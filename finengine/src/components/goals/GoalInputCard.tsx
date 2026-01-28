@@ -2,8 +2,8 @@
 
 import { useMemo, useState } from "react";
 import { useFinance } from "@/context/FinanceContext";
-import type { GoalPriority, GoalType } from "@/types/finance";
-import { computeDelayImpact } from "@/hooks/useConsequenceEngine";
+import type { GoalPriority, GoalType, InflationCategory, Goal } from "@/types/finance";
+import { solveGoalFeasibility } from "@/lib/solvers";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -29,44 +29,64 @@ const GOAL_TYPE_LABELS: Record<GoalType, string> = {
   REGIME_CHANGE: "Regime Change (adds EMI impact)",
 };
 
+const INFLATION_CATEGORY_LABELS: Record<InflationCategory, string> = {
+  GENERIC: "Generic (6%)",
+  EDUCATION: "Education (10%)",
+  REAL_ESTATE: "Real Estate (6%)",
+};
+
 export function GoalInputCard() {
   const { state, addGoal } = useFinance();
 
   const [name, setName] = useState("");
   const [cost, setCost] = useState("");
+  const [targetMonth, setTargetMonth] = useState("12"); // Default 1 year
   const [priority, setPriority] = useState<GoalPriority>("Medium");
   const [type, setType] = useState<GoalType>("CONSUMPTION");
+  const [inflationCategory, setInflationCategory] = useState<InflationCategory>("GENERIC");
+  const [fundingLoan, setFundingLoan] = useState("0");
   const [emiImpact, setEmiImpact] = useState("");
 
   const canSubmit = useMemo(() => {
     const c = toNumber(cost);
-    if (!name.trim() || c <= 0) return false;
+    const t = toNumber(targetMonth);
+    if (!name.trim() || c <= 0 || t <= 0) return false;
     if (type === "REGIME_CHANGE" && toNumber(emiImpact) < 0) return false;
     return true;
-  }, [name, cost, type, emiImpact]);
+  }, [name, cost, targetMonth, type, emiImpact]);
 
-  const impactPreview = useMemo(() => {
+  // Build candidate goal for feasibility check
+  const candidateGoal: Goal | null = useMemo(() => {
     if (!canSubmit) return null;
-    if (state.goals.length === 0) return null;
-
-    const candidateGoal = {
+    return {
       id: "__candidate__",
       name: name.trim(),
       cost: toNumber(cost),
+      target_month: toNumber(targetMonth),
       priority,
       type,
+      inflation_category: inflationCategory,
+      funding_loan_amount: toNumber(fundingLoan),
+      funding_asset_ids: [], // TODO: Add asset selection UI
       emiImpact: type === "REGIME_CHANGE" ? toNumber(emiImpact) : undefined,
-    } as const;
+    };
+  }, [canSubmit, name, cost, targetMonth, priority, type, inflationCategory, fundingLoan, emiImpact]);
 
-    return computeDelayImpact(state, candidateGoal);
-  }, [canSubmit, state, name, cost, priority, type, emiImpact]);
+  // Run feasibility solver
+  const feasibilityReport = useMemo(() => {
+    if (!candidateGoal) return null;
+    return solveGoalFeasibility(state, candidateGoal);
+  }, [candidateGoal, state]);
+
+  const formatCurrency = (n: number) =>
+    new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 }).format(n);
 
   return (
     <Card>
       <CardHeader className="space-y-1">
         <CardTitle className="text-base">Add a goal</CardTitle>
         <p className="text-sm text-zinc-600">
-          Test purchases and see how they shift your timeline.
+          Test purchases and see how they affect your retirement.
         </p>
       </CardHeader>
       <CardContent className="space-y-5">
@@ -82,13 +102,24 @@ export function GoalInputCard() {
           </div>
 
           <div className="space-y-2">
-            <Label htmlFor="goalCost">Cost</Label>
+            <Label htmlFor="goalCost">Cost (Present Value)</Label>
             <Input
               id="goalCost"
               inputMode="numeric"
               value={cost}
               onChange={(e) => setCost(e.target.value)}
               placeholder="250000"
+            />
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="targetMonth">Target (months from now)</Label>
+            <Input
+              id="targetMonth"
+              inputMode="numeric"
+              value={targetMonth}
+              onChange={(e) => setTargetMonth(e.target.value)}
+              placeholder="12"
             />
           </div>
 
@@ -102,6 +133,25 @@ export function GoalInputCard() {
                 <SelectItem value="High">High</SelectItem>
                 <SelectItem value="Medium">Medium</SelectItem>
                 <SelectItem value="Low">Low</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="space-y-2">
+            <Label>Inflation Category</Label>
+            <Select
+              value={inflationCategory}
+              onValueChange={(v) => setInflationCategory(v as InflationCategory)}
+            >
+              <SelectTrigger>
+                <SelectValue placeholder="Select category" />
+              </SelectTrigger>
+              <SelectContent>
+                {Object.entries(INFLATION_CATEGORY_LABELS).map(([k, label]) => (
+                  <SelectItem key={k} value={k}>
+                    {label}
+                  </SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </div>
@@ -122,9 +172,21 @@ export function GoalInputCard() {
             </Select>
           </div>
 
+          <div className="space-y-2">
+            <Label htmlFor="fundingLoan">Loan Amount (y)</Label>
+            <Input
+              id="fundingLoan"
+              inputMode="numeric"
+              value={fundingLoan}
+              onChange={(e) => setFundingLoan(e.target.value)}
+              placeholder="0"
+            />
+            <p className="text-xs text-zinc-600">Debt to take for this goal</p>
+          </div>
+
           {type === "REGIME_CHANGE" ? (
-            <div className="space-y-2 md:col-span-2">
-              <Label htmlFor="emiImpact">Added monthly EMI impact (optional)</Label>
+            <div className="space-y-2">
+              <Label htmlFor="emiImpact">New EMI (after goal)</Label>
               <Input
                 id="emiImpact"
                 inputMode="numeric"
@@ -132,42 +194,76 @@ export function GoalInputCard() {
                 onChange={(e) => setEmiImpact(e.target.value)}
                 placeholder="30000"
               />
+              <p className="text-xs text-zinc-600">Monthly EMI added after achieving goal</p>
             </div>
           ) : null}
         </div>
 
-        {impactPreview ? (
-          <div className="rounded-lg border bg-zinc-50 p-3">
+        {/* Feasibility Report */}
+        {feasibilityReport ? (
+          <div className="rounded-lg border bg-zinc-50 p-3 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-sm font-semibold text-zinc-900">Feasibility check</p>
-              {impactPreview.candidateTimeline ? (
-                <Badge variant="secondary">
-                  Achievable in {impactPreview.candidateTimeline.monthsToAchieve} month(s)
-                </Badge>
-              ) : (
-                <Badge variant="secondary">Achievability pending</Badge>
+              <p className="text-sm font-semibold text-zinc-900">Feasibility Check</p>
+              <Badge
+                variant={
+                  feasibilityReport.status === "FEASIBLE"
+                    ? "default"
+                    : feasibilityReport.status === "RETIREMENT_RISK"
+                    ? "secondary"
+                    : "outline"
+                }
+              >
+                {feasibilityReport.status === "FEASIBLE"
+                  ? "Feasible"
+                  : feasibilityReport.status === "RETIREMENT_RISK"
+                  ? "Retirement at Risk"
+                  : "Impossible"}
+              </Badge>
+            </div>
+
+            <div className="text-sm text-zinc-700 space-y-1">
+              <p>
+                <span className="font-medium">Future Cost:</span>{" "}
+                {formatCurrency(feasibilityReport.future_cost)}
+              </p>
+              <p>
+                <span className="font-medium">Required Savings (x):</span>{" "}
+                {formatCurrency(feasibilityReport.required_savings)}
+              </p>
+              <p>
+                <span className="font-medium">Available Cash:</span>{" "}
+                {formatCurrency(feasibilityReport.available_cash_at_goal)}
+              </p>
+              {feasibilityReport.deficit_amount !== null && (
+                <p className="text-rose-600">
+                  <span className="font-medium">Deficit:</span>{" "}
+                  {formatCurrency(feasibilityReport.deficit_amount)}
+                </p>
+              )}
+              {feasibilityReport.bankruptcy_age !== null && (
+                <p className="text-rose-600">
+                  <span className="font-medium">Bankruptcy Age:</span>{" "}
+                  {feasibilityReport.bankruptcy_age.toFixed(1)}
+                </p>
               )}
             </div>
 
-            <div className="mt-2 space-y-1 text-sm text-zinc-700">
-              {Object.entries(impactPreview.delaysByGoalId)
-                .filter(([, delay]) => delay > 0)
-                .sort((a, b) => b[1] - a[1])
-                .slice(0, 3)
-                .map(([goalId, delay]) => {
-                  const goalName = state.goals.find((g) => g.id === goalId)?.name ?? "a goal";
-                  return (
-                    <p key={goalId}>
-                      Buying this delays {goalName} by <span className="font-semibold">{delay}</span>{" "}
-                      month(s).
-                    </p>
-                  );
-                })}
-
-              {Object.values(impactPreview.delaysByGoalId).every((d) => d === 0) ? (
-                <p>No delays detected for existing goals (with current assumptions).</p>
-              ) : null}
-            </div>
+            {/* Suggestions */}
+            {feasibilityReport.suggestions.length > 0 ? (
+              <div className="border-t pt-2 mt-2">
+                <p className="text-xs font-semibold text-zinc-700 mb-1">Suggestions:</p>
+                <ul className="text-xs text-zinc-600 space-y-1">
+                  {feasibilityReport.suggestions.map((s, i) => (
+                    <li key={i}>
+                      <Badge variant="outline" className="mr-1 text-xs">
+                        {s.type}
+                      </Badge>
+                      {s.description}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
           </div>
         ) : null}
 
@@ -177,20 +273,29 @@ export function GoalInputCard() {
             disabled={!canSubmit}
             onClick={() => {
               const c = toNumber(cost);
-              if (!name.trim() || c <= 0) return;
+              const t = toNumber(targetMonth);
+              if (!name.trim() || c <= 0 || t <= 0) return;
 
               addGoal({
                 name: name.trim(),
                 cost: c,
+                target_month: t,
                 priority,
                 type,
+                inflation_category: inflationCategory,
+                funding_loan_amount: toNumber(fundingLoan),
+                funding_asset_ids: [],
                 emiImpact: type === "REGIME_CHANGE" ? toNumber(emiImpact) : undefined,
               });
 
+              // Reset form
               setName("");
               setCost("");
+              setTargetMonth("12");
               setPriority("Medium");
               setType("CONSUMPTION");
+              setInflationCategory("GENERIC");
+              setFundingLoan("0");
               setEmiImpact("");
             }}
           >
@@ -201,4 +306,3 @@ export function GoalInputCard() {
     </Card>
   );
 }
-

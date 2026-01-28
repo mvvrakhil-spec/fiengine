@@ -7,14 +7,15 @@ export default function Home() {
       <main className="mx-auto w-full max-w-6xl px-4 py-8 md:px-6">
         <header className="mb-6 space-y-2">
           <p className="text-xs font-semibold tracking-wide text-zinc-500">
-            AssetOS • Testing UI
+            AssetOS • Lifecycle Engine
           </p>
           <h1 className="text-2xl font-semibold tracking-tight text-zinc-900">
-            Translate financial decisions into life consequences (time).
+            Translate financial decisions into life consequences.
           </h1>
           <p className="max-w-2xl text-sm text-zinc-600">
-            True Surplus fills your Safety Buffer first. Only once the buffer is full does money
-            flow to goals.
+            Simulate your financial future from now until retirement and beyond.
+            Goals are funded via savings (x) + loans (y) + assets (z).
+            The engine checks if your retirement remains safe after each decision.
           </p>
         </header>
 

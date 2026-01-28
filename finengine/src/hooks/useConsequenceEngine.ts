@@ -1,249 +1,336 @@
 import { useMemo } from "react";
-import type { Goal, GoalTimeline, GoalType, UserState } from "@/types/finance";
+import type {
+  Asset,
+  EngineResult,
+  Goal,
+  GoalFundingStatus,
+  GoalStatus,
+  InflationCategory,
+  InflationSettings,
+  Loan,
+  UserState,
+} from "@/types/finance";
+
+// =============================================================================
+// CONSTANTS
+// =============================================================================
 
 const MONTHS_PER_YEAR = 12;
 
-function addMonths(date: Date, monthsToAdd: number) {
-  const d = new Date(date);
-  d.setMonth(d.getMonth() + monthsToAdd);
-  return d;
-}
+// =============================================================================
+// HELPER FUNCTIONS
+// =============================================================================
 
-function priorityRank(priority: Goal["priority"]) {
-  switch (priority) {
-    case "High":
-      return 0;
-    case "Medium":
-      return 1;
-    case "Low":
-      return 2;
+/**
+ * Get inflation rate for a specific category
+ */
+export function getInflationRate(
+  category: InflationCategory,
+  settings: InflationSettings
+): number {
+  switch (category) {
+    case "EDUCATION":
+      return settings.education;
+    case "REAL_ESTATE":
+      return settings.real_estate;
+    case "GENERIC":
     default:
-      return 999;
+      return settings.generic;
   }
 }
 
-function clampNonNegative(n: number) {
+/**
+ * Calculate future value with compound inflation
+ * FV = PV * (1 + rate)^years
+ */
+export function calculateFutureValue(
+  presentValue: number,
+  annualInflationRate: number,
+  months: number
+): number {
+  const years = months / MONTHS_PER_YEAR;
+  return presentValue * Math.pow(1 + annualInflationRate, years);
+}
+
+/**
+ * Calculate future value for a goal based on its inflation category
+ */
+export function calculateGoalFutureValue(
+  goal: Goal,
+  inflationSettings: InflationSettings
+): number {
+  const rate = getInflationRate(goal.inflation_category, inflationSettings);
+  return calculateFutureValue(goal.cost, rate, goal.target_month);
+}
+
+/**
+ * Sum current values of assets by their IDs
+ */
+export function sumAssetValues(assetIds: string[], assets: Asset[]): number {
+  const assetMap = new Map(assets.map((a) => [a.id, a]));
+  return assetIds.reduce((sum, id) => {
+    const asset = assetMap.get(id);
+    return sum + (asset?.currentValue ?? 0);
+  }, 0);
+}
+
+/**
+ * Calculate total active loan EMIs at a given month
+ * Loans stop contributing EMI after their tenure expires
+ */
+export function sumActiveLoanEMIs(
+  loans: Loan[],
+  currentMonth: number,
+  /** Additional EMIs added by achieved goals: Map<startMonth, {emi, tenureMonths}> */
+  goalEMIs: Map<number, { emi: number; tenureMonths: number }> = new Map()
+): number {
+  // Base loans
+  let totalEMI = loans.reduce((sum, loan) => {
+    if (currentMonth < loan.remaining_tenure_months) {
+      return sum + loan.emi;
+    }
+    return sum;
+  }, 0);
+
+  // Goal-triggered EMIs
+  for (const [startMonth, { emi, tenureMonths }] of goalEMIs.entries()) {
+    if (currentMonth >= startMonth && currentMonth < startMonth + tenureMonths) {
+      totalEMI += emi;
+    }
+  }
+
+  return totalEMI;
+}
+
+/**
+ * Clamp to non-negative (used for cash values)
+ */
+function clampNonNegative(n: number): number {
   return Number.isFinite(n) ? Math.max(0, n) : 0;
 }
 
-export type EngineWarningCode =
-  | "NEGATIVE_SURPLUS"
-  | "BUFFER_UNREACHABLE"
-  | "GOALS_UNREACHABLE";
+// =============================================================================
+// LIFECYCLE SIMULATION ENGINE
+// =============================================================================
 
-export interface EngineWarning {
-  code: EngineWarningCode;
-  message: string;
+export interface SimulationOptions {
+  /** Starting date for the simulation (defaults to now) */
+  startDate?: Date;
 }
 
-export interface EngineResult {
-  totalLoanEmi: number;
-  trueSurplus: number;
-  bufferTarget: number;
-  bufferDeficit: number;
-  bufferIsFull: boolean;
-  bufferMonthsToFill: number | null;
-  timelines: GoalTimeline[];
-  warnings: EngineWarning[];
-}
-
-export function simulateConsequenceEngine(
+/**
+ * Run a lifecycle simulation from current age to life expectancy.
+ *
+ * Phase 1 (Working): Income grows annually, expenses grow annually
+ * Phase 2 (Retired): Income = 0, expenses continue to grow
+ *
+ * Goals are processed at their target_month:
+ * - Deduct required savings (x = FV - loan - assets)
+ * - Add new EMI if goal has emiImpact
+ * - Remove liquidated assets from pool
+ */
+export function simulateLifecycle(
   state: UserState,
-  startDate = new Date(),
-) {
-  const warnings: EngineWarning[] = [];
+  goalsToInclude: Goal[],
+  options: SimulationOptions = {}
+): EngineResult {
+  const { current_age, retirement_age, life_expectancy } = state.life_events;
 
-  const baseLoanEmi = state.loans.reduce((sum, l) => sum + (l.emi || 0), 0);
-  const trueSurplusNow = state.income - state.expenses - baseLoanEmi;
-
-  const bufferTarget = clampNonNegative(state.expenses * state.buffer_target_months);
-  const bufferDeficit = Math.max(0, bufferTarget - state.cash);
-
-  if (trueSurplusNow <= 0) {
-    warnings.push({
-      code: "NEGATIVE_SURPLUS",
-      message:
-        "Your True Surplus is non-positive. The Safety Buffer and goals may be unreachable unless income increases or expenses/EMIs decrease.",
-    });
-  }
-
-  // Month-by-month simulation, respecting:
-  // - Surplus fills buffer first
-  // - Only when buffer is full does money flow to goals
-  let month = 0;
-  let income = state.income;
-  let expenses = state.expenses;
-  let loanEmi = baseLoanEmi;
-
-  const assetsPoolInitial = state.assets.reduce(
-    (sum, a) => sum + (a.currentValue || 0),
-    0,
-  );
-  let assetsPool = clampNonNegative(assetsPoolInitial);
-
-  // cash is total liquid cash. We never let goals spend below bufferTarget once full.
-  let cash = clampNonNegative(state.cash);
-
-  const applyAnnualGrowthIfNeeded = () => {
-    if (month > 0 && month % MONTHS_PER_YEAR === 0) {
-      income *= 1 + state.income_growth;
-      expenses *= 1 + state.expense_growth;
-    }
-  };
-
-  const monthlySurplus = () => income - expenses - loanEmi;
-
-  let bufferMonthsToFill: number | null = null;
-  if (cash >= bufferTarget) {
-    bufferMonthsToFill = 0;
-  } else {
-    // Fill buffer first.
-    // If surplus is <= 0, this may not terminate; cap iterations.
-    const MAX_MONTHS = 12 * 80; // 80 years safety cap
-    while (cash < bufferTarget && month < MAX_MONTHS) {
-      const s = monthlySurplus();
-      if (s <= 0) {
-        warnings.push({
-          code: "BUFFER_UNREACHABLE",
-          message:
-            "With current numbers, your Safety Buffer cannot be filled (True Surplus ≤ 0).",
-        });
-        bufferMonthsToFill = null;
-        break;
-      }
-      cash += s;
-      month += 1;
-      applyAnnualGrowthIfNeeded();
-    }
-    if (cash >= bufferTarget) bufferMonthsToFill = month;
-  }
-
-  const bufferIsFull = cash >= bufferTarget;
-
-  // If buffer isn't full, goals don't receive flows yet.
-  if (!bufferIsFull) {
+  // Validation
+  if (current_age >= life_expectancy) {
     return {
-      totalLoanEmi: baseLoanEmi,
-      trueSurplus: trueSurplusNow,
-      bufferTarget,
-      bufferDeficit,
-      bufferIsFull,
-      bufferMonthsToFill,
-      timelines: [],
-      warnings,
+      timeline_months: 0,
+      is_retirement_safe: true,
+      bankruptcy_age: null,
+      goals_status: [],
+      cash_trajectory: [state.cash],
     };
   }
 
-  // Once buffer is full, only cash above bufferTarget is allocatable to goals.
-  let goalCash = cash - bufferTarget;
-
-  // Sort goals by priority (stable).
-  const goalsSorted = [...state.goals].sort((a, b) => {
-    const pr = priorityRank(a.priority) - priorityRank(b.priority);
-    return pr !== 0 ? pr : 0;
-  });
-
-  const timelines: GoalTimeline[] = [];
-
-  const isLifeEvent = (t: GoalType) => t === "LIFE_EVENT";
-  const isRegimeChange = (t: GoalType) => t === "REGIME_CHANGE";
-
-  const MAX_MONTHS = 12 * 80; // 80 years safety cap
-
-  for (const goal of goalsSorted) {
-    // Keep simulating until we can fund this goal.
-    while (goalCash < goal.cost && month < MAX_MONTHS) {
-      const s = monthlySurplus();
-      if (s <= 0) {
-        warnings.push({
-          code: "GOALS_UNREACHABLE",
-          message:
-            "With current numbers, goals are not progressing (monthly surplus ≤ 0 once buffer is full).",
-        });
-        break;
-      }
-
-      goalCash += s;
-      month += 1;
-      applyAnnualGrowthIfNeeded();
-    }
-
-    if (goalCash < goal.cost) {
-      // Try liquidating assets for LIFE_EVENT goals.
-      if (isLifeEvent(goal.type) && goalCash + assetsPool >= goal.cost) {
-        const needed = goal.cost - goalCash;
-        const used = Math.min(assetsPool, needed);
-        assetsPool -= used;
-        goalCash += used;
-      }
-    }
-
-    if (goalCash >= goal.cost) {
-      goalCash -= goal.cost;
-      timelines.push({
-        goalId: goal.id,
-        goalName: goal.name,
-        achievableDate: addMonths(startDate, month),
-        monthsToAchieve: month,
-      });
-
-      if (isRegimeChange(goal.type) && goal.emiImpact && goal.emiImpact > 0) {
-        loanEmi += goal.emiImpact;
-      }
-    } else {
-      // Unreachable within cap
-      timelines.push({
-        goalId: goal.id,
-        goalName: goal.name,
-        achievableDate: addMonths(startDate, MAX_MONTHS),
-        monthsToAchieve: MAX_MONTHS,
-      });
-    }
-  }
-
-  return {
-    totalLoanEmi: baseLoanEmi,
-    trueSurplus: trueSurplusNow,
-    bufferTarget,
-    bufferDeficit,
-    bufferIsFull,
-    bufferMonthsToFill,
-    timelines,
-    warnings,
-  };
-}
-
-export function computeDelayImpact(
-  state: UserState,
-  candidateGoal: Goal,
-  startDate = new Date(),
-) {
-  const baseline = simulateConsequenceEngine(state, startDate);
-  const withCandidate = simulateConsequenceEngine(
-    { ...state, goals: [...state.goals, candidateGoal] },
-    startDate,
+  const totalMonths = (life_expectancy - current_age) * MONTHS_PER_YEAR;
+  const retirementMonth = Math.max(
+    0,
+    (retirement_age - current_age) * MONTHS_PER_YEAR
   );
 
-  const baselineById = new Map(baseline.timelines.map((t) => [t.goalId, t]));
-  const withById = new Map(withCandidate.timelines.map((t) => [t.goalId, t]));
+  // Mutable simulation state
+  let cash = clampNonNegative(state.cash);
+  let income = state.income;
+  let expenses = state.expenses;
 
-  const delaysByGoalId: Record<string, number> = {};
-  for (const [goalId, baseT] of baselineById.entries()) {
-    const withT = withById.get(goalId);
-    if (!withT) continue;
-    const delta = withT.monthsToAchieve - baseT.monthsToAchieve;
-    delaysByGoalId[goalId] = Math.max(0, delta);
+  // Track assets that can be liquidated
+  const availableAssets = new Map<string, Asset>(
+    state.assets.map((a) => [a.id, { ...a }])
+  );
+
+  // Track EMIs added by goals: Map<startMonth, {emi, tenureMonths}>
+  const goalEMIs = new Map<number, { emi: number; tenureMonths: number }>();
+
+  // Index goals by target month for efficient lookup
+  const goalsByMonth = new Map<number, Goal[]>();
+  for (const goal of goalsToInclude) {
+    const month = goal.target_month;
+    if (!goalsByMonth.has(month)) {
+      goalsByMonth.set(month, []);
+    }
+    goalsByMonth.get(month)!.push(goal);
   }
 
+  // Output tracking
+  const cashTrajectory: number[] = [];
+  let bankruptcyAge: number | null = null;
+  const goalOutcomes = new Map<
+    string,
+    {
+      status: GoalFundingStatus;
+      futureCost: number;
+      fundedBy: { savings: number; loan: number; assets: number };
+    }
+  >();
+
+  // Initialize goal outcomes as UNFUNDED
+  for (const goal of goalsToInclude) {
+    const futureCost = calculateGoalFutureValue(goal, state.inflation);
+    goalOutcomes.set(goal.id, {
+      status: "UNFUNDED",
+      futureCost,
+      fundedBy: { savings: 0, loan: 0, assets: 0 },
+    });
+  }
+
+  // ==========================================================================
+  // MAIN SIMULATION LOOP
+  // ==========================================================================
+
+  for (let month = 0; month <= totalMonths; month++) {
+    // --- PHASE CHECK ---
+    const isRetired = month >= retirementMonth;
+    const currentIncome = isRetired ? 0 : income;
+
+    // --- CALCULATE CURRENT EMI ---
+    const currentEMI = sumActiveLoanEMIs(state.loans, month, goalEMIs);
+
+    // --- MONTHLY CASH FLOW ---
+    const surplus = currentIncome - expenses - currentEMI;
+    cash += surplus;
+
+    // --- GOAL EVENTS AT THIS MONTH ---
+    const goalsThisMonth = goalsByMonth.get(month);
+    if (goalsThisMonth) {
+      for (const goal of goalsThisMonth) {
+        const outcome = goalOutcomes.get(goal.id)!;
+        const futureCost = outcome.futureCost;
+
+        // Calculate asset value to liquidate
+        let assetValue = 0;
+        for (const assetId of goal.funding_asset_ids) {
+          const asset = availableAssets.get(assetId);
+          if (asset) {
+            assetValue += asset.currentValue;
+            availableAssets.delete(assetId); // Remove from pool
+          }
+        }
+
+        // Calculate required savings: x = FV - y - z
+        const loanAmount = goal.funding_loan_amount;
+        const requiredSavings = Math.max(0, futureCost - loanAmount - assetValue);
+
+        // Check if we can afford it
+        if (cash >= requiredSavings) {
+          // Deduct from cash
+          cash -= requiredSavings;
+
+          // Add new EMI if goal triggers one
+          if (goal.emiImpact && goal.emiImpact > 0) {
+            goalEMIs.set(month, {
+              emi: goal.emiImpact,
+              tenureMonths: goal.emiTenureMonths ?? 12 * 20, // default 20 years
+            });
+          }
+
+          outcome.status = "ON_TRACK";
+          outcome.fundedBy = {
+            savings: requiredSavings,
+            loan: loanAmount,
+            assets: assetValue,
+          };
+        } else {
+          // Can't afford - mark as delayed/unfunded
+          outcome.status = cash > 0 ? "DELAYED" : "UNFUNDED";
+          outcome.fundedBy = {
+            savings: 0,
+            loan: 0,
+            assets: 0,
+          };
+        }
+      }
+    }
+
+    // --- BANKRUPTCY CHECK ---
+    if (cash < 0 && bankruptcyAge === null) {
+      bankruptcyAge = current_age + month / MONTHS_PER_YEAR;
+    }
+
+    // Record cash at end of month
+    cashTrajectory.push(cash);
+
+    // --- ANNUAL GROWTH (apply at year boundaries) ---
+    if (month > 0 && month % MONTHS_PER_YEAR === 0) {
+      if (!isRetired) {
+        income *= 1 + state.income_growth;
+      }
+      // Expenses grow in both phases
+      expenses *= 1 + state.expense_growth;
+    }
+  }
+
+  // ==========================================================================
+  // BUILD RESULT
+  // ==========================================================================
+
+  const goalsStatus: GoalStatus[] = goalsToInclude.map((goal) => {
+    const outcome = goalOutcomes.get(goal.id)!;
+    return {
+      goal_id: goal.id,
+      goal_name: goal.name,
+      status: outcome.status,
+      future_cost: outcome.futureCost,
+      target_month: goal.target_month,
+      funded_by: outcome.fundedBy,
+    };
+  });
+
+  // Retirement is safe if we never went bankrupt OR if bankruptcy only happened
+  // before retirement (which is still a problem but not "retirement" risk)
+  const isRetirementSafe =
+    bankruptcyAge === null || bankruptcyAge < current_age;
+
   return {
-    baseline,
-    withCandidate,
-    delaysByGoalId,
-    candidateTimeline: withById.get(candidateGoal.id) ?? null,
+    timeline_months: totalMonths,
+    is_retirement_safe: isRetirementSafe,
+    bankruptcy_age: bankruptcyAge,
+    goals_status: goalsStatus,
+    cash_trajectory: cashTrajectory,
   };
 }
 
+// =============================================================================
+// REACT HOOK
+// =============================================================================
+
+/**
+ * React hook for the lifecycle consequence engine.
+ * Returns memoized simulation results that update when state changes.
+ */
 export function useConsequenceEngine(state: UserState): EngineResult {
-  return useMemo(() => simulateConsequenceEngine(state), [state]);
+  return useMemo(
+    () => simulateLifecycle(state, state.goals),
+    [state]
+  );
 }
 
+// =============================================================================
+// UTILITY EXPORTS (for use by solvers.ts)
+// =============================================================================
+
+export { MONTHS_PER_YEAR };
