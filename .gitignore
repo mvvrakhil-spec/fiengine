@@ -1,0 +1,12 @@
+# Dependencies and caches
+.npm-cache
+node_modules
+.pnp
+.pnp.*
+
+# OS
+.DS_Store
+
+# Env
+.env*
+*.pem
